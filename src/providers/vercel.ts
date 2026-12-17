@@ -4,7 +4,8 @@ import {
   CreateProjectEnv12,
   OneTarget,
 } from '@vercel/sdk/models/createprojectenvop.js';
-import { FilterProjectEnvsResponseBody3 } from '@vercel/sdk/models/filterprojectenvsop.js';
+import type { EditProjectEnvTarget } from '@vercel/sdk/models/editprojectenvop.js';
+import { VercelError } from '@vercel/sdk/models/vercelerror.js';
 import {
   ConfigError,
   VercelApiError,
@@ -12,6 +13,10 @@ import {
 } from '../types/index.js';
 import { prompt } from '../utils/input.js';
 import { getProjectIdFromFile, getVercelToken } from '../utils/vercel.js';
+import {
+  planVercelEnvChanges,
+  type VercelScope,
+} from '../utils/vercel-env-plan.js';
 
 const KNOWN_VERCEL_TARGETS = ['production', 'preview', 'development'] as const;
 
@@ -91,112 +96,138 @@ export async function pushToVercel(options: VercelPushOptions): Promise<void> {
     console.log(
       `Fetching current ${environmentTarget} environment variables for project ${projectId}...`
     );
-    const currentEnvs = (await vercel.projects.filterProjectEnvs({
-      idOrName: projectId,
-    })) as FilterProjectEnvsResponseBody3;
-
-    const targetEnvs = (currentEnvs.envs || []).filter(env => {
-      if (isKnownTarget) {
-        if (!Array.isArray(env.target)) {
-          return false;
-        }
-
-        return env.target
-          .map(t => String(t).toLowerCase())
-          .includes(normalizedTarget);
-      }
-
-      if (
-        customEnvironmentId &&
-        Array.isArray(env.customEnvironmentIds) &&
-        env.customEnvironmentIds.includes(customEnvironmentId)
-      ) {
-        return true;
-      }
-
-      return false;
-    });
-
-    console.log(
-      `Current ${environmentTarget} environment variables: ${targetEnvs.length}`
-    );
-
-    // Confirm before proceeding with reset
-    if (!options.skipConfirmation) {
-      console.log(
-        `\nThis will reset ALL ${environmentTarget} environment variables for the project.`
-      );
-      console.log('The following variables will be deployed:');
-      Object.keys(envVars).forEach(key => {
-        console.log(`- ${key}`);
+    const currentEnvs = await vercel.projects
+      .filterProjectEnvs({ idOrName: projectId, decrypt: 'true' })
+      .catch((error: unknown) => {
+        // Error messages can quote the response body, which holds decrypted values.
+        throw new VercelApiError(
+          error instanceof VercelError
+            ? `Failed to fetch environment variables: HTTP ${error.statusCode}`
+            : 'Failed to fetch environment variables'
+        );
       });
 
-      const confirmation = await prompt(
-        '\nProceed with reset and deployment? (yes/no): '
+    // Without a full list, cleanup would silently skip stale variables.
+    if (!('envs' in currentEnvs)) {
+      throw new VercelApiError(
+        'Unexpected response when fetching environment variables'
       );
+    }
+
+    const remote = currentEnvs.envs.flatMap(env =>
+      env.id && env.key
+        ? [
+            {
+              id: env.id,
+              key: env.key,
+              value: env.value,
+              type: env.type,
+              target: Array.isArray(env.target)
+                ? env.target
+                : env.target
+                  ? [env.target]
+                  : [],
+              customEnvironmentIds: env.customEnvironmentIds ?? [],
+              gitBranch: env.gitBranch,
+            },
+          ]
+        : []
+    );
+
+    const scope: VercelScope = customEnvironmentId
+      ? { kind: 'custom', id: customEnvironmentId }
+      : { kind: 'target', target: normalizedTarget };
+    const plan = planVercelEnvChanges(envVars, remote, scope);
+
+    const changes = [
+      ...plan.create.map(env => `+ ${env.key}`),
+      ...plan.update.map(env => `~ ${env.key}`),
+      ...[...plan.remove, ...plan.detach].map(env => `- ${env.key}`),
+    ];
+
+    console.log(
+      `${plan.unchanged.length} unchanged, ${plan.create.length} to add, ${plan.update.length} to update, ${plan.remove.length + plan.detach.length} to remove`
+    );
+
+    if (changes.length === 0) {
+      console.log(`Vercel ${environmentTarget} environment is up to date.`);
+      return;
+    }
+
+    if (!options.skipConfirmation) {
+      console.log(`\nChanges to the ${environmentTarget} environment:`);
+      changes.forEach(line => {
+        console.log(line);
+      });
+
+      const confirmation = await prompt('\nApply these changes? (yes/no): ');
       if (confirmation.toLowerCase() !== 'yes') {
         console.log('Operation cancelled.');
         return;
       }
     }
 
-    // Delete existing environment variables if any
-    if (targetEnvs.length > 0) {
-      console.log(
-        `Deleting existing ${environmentTarget} environment variables...`
-      );
-      for (const env of targetEnvs) {
-        if (env.id) {
-          await vercel.projects.removeProjectEnv({
-            idOrName: projectId,
-            id: env.id,
-          });
-          console.log(`Deleted ${env.key}`);
-        }
-      }
+    for (const env of plan.remove) {
+      await vercel.projects.removeProjectEnv({
+        idOrName: projectId,
+        id: env.id,
+      });
+      console.log(`Removed ${env.key}`);
     }
 
-    // Create new environment variables
-    console.log('Deploying new environment variables...');
-    const requestBody = Object.entries(envVars).map<
-      CreateProjectEnv11 | CreateProjectEnv12
-    >(([key, value]) => {
-      const isSecret =
-        key.includes('KEY') || key.includes('SECRET') || key.includes('TOKEN');
+    // Shared variables keep their other targets; only this one is taken off.
+    for (const env of plan.detach) {
+      await vercel.projects.editProjectEnv({
+        idOrName: projectId,
+        id: env.id,
+        requestBody:
+          scope.kind === 'target'
+            ? { target: env.target as EditProjectEnvTarget[] }
+            : { customEnvironmentIds: env.customEnvironmentIds },
+      });
+      console.log(`Removed ${env.key} from ${environmentTarget}`);
+    }
 
-      if (isKnownTarget) {
-        return {
-          key,
-          value: String(value),
-          target: [normalizedTarget] as unknown as OneTarget[],
-          type: isSecret ? 'encrypted' : 'plain',
-        } satisfies CreateProjectEnv11;
-      }
+    for (const env of plan.update) {
+      await vercel.projects.editProjectEnv({
+        idOrName: projectId,
+        id: env.id,
+        requestBody: { value: env.value, type: env.type },
+      });
+      console.log(`Updated ${env.key}`);
+    }
 
-      if (!customEnvironmentId) {
-        throw new ConfigError(
-          `Custom environment "${environmentTarget}" not found for project ${projectId}`
+    if (plan.create.length > 0) {
+      const { failed } = await vercel.projects.createProjectEnv({
+        idOrName: projectId,
+        requestBody: plan.create.map<CreateProjectEnv11 | CreateProjectEnv12>(
+          ({ key, value, type }) =>
+            scope.kind === 'target'
+              ? {
+                  key,
+                  value,
+                  type,
+                  target: [scope.target] as unknown as OneTarget[],
+                }
+              : { key, value, type, customEnvironmentIds: [scope.id] }
+        ),
+      });
+      if (failed.length > 0) {
+        const reasons = failed.map(({ error }) =>
+          [error.key ?? error.envVarKey, error.code].filter(Boolean).join(': ')
+        );
+        throw new VercelApiError(
+          `Failed to add variables (${reasons.join(', ')})`
         );
       }
-
-      return {
-        key,
-        value: String(value),
-        type: isSecret ? 'encrypted' : 'plain',
-        customEnvironmentIds: [customEnvironmentId],
-      } satisfies CreateProjectEnv12;
-    });
-
-    const _addResponse = await vercel.projects.createProjectEnv({
-      idOrName: projectId,
-      upsert: 'true',
-      requestBody,
-    });
+      plan.create.forEach(env => {
+        console.log(`Added ${env.key}`);
+      });
+    }
 
     console.log(
       `Environment variables successfully deployed to Vercel ${environmentTarget} environment!`
     );
-    console.log(`Total variables deployed: ${Object.keys(envVars).length}`);
   } catch (error) {
     if (error instanceof ConfigError) {
       throw error;
